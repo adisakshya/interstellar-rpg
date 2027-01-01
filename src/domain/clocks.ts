@@ -137,12 +137,15 @@ export function createClockHandlers(
     const progressAt = (T: number) => kept + ((T - T0) / (T1 - T0)) * (1 - kept);
 
     // Everything due in the span, in T order: message deliveries first (news can inform a decision at the same
-    // moment), then resources running out, then decision triggers, each by id.
+    // moment), then resources running out, then hazards landing, then decision triggers, each by id. Hazards come
+    // before triggers so a checkpoint taken at a hazard's own moment already holds its effects: a restore resumes at
+    // that T, and a hazard is never re-applied at or before the T it resumes from.
     type Step =
       | { T: number; order: 0; id: string; message: MessageState }
       | { T: number; order: 1; id: string }
-      | { T: number; order: 2; id: string; decision: DecisionDef }
-      | { T: number; order: 3; id: string; hazard: HazardDef };
+      | { T: number; order: 2; id: string; hazard: HazardDef }
+      | { T: number; order: 3; id: string; decision: DecisionDef };
+    const byTime = (a: Step, b: Step) => a.T - b.T || a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const steps: Step[] = [
       ...state.messages
         .filter((m) => !m.delivered && m.deliverT <= Tend)
@@ -150,9 +153,6 @@ export function createClockHandlers(
       ...depletionTimes(state, tables, rateOf)
         .filter((r) => r.T <= Tend)
         .map((r): Step => ({ T: r.T, order: 1, id: r.id })),
-      ...decisions
-        .filter((d) => state.decisions[d.id] === undefined && times.get(d.id)!.trigger <= Tend)
-        .map((decision): Step => ({ T: times.get(decision.id)!.trigger, order: 2, id: decision.id, decision })),
       // Hazards land at their decision's deadline, if that decision was resolved with the option that triggers them. A
       // decision cannot resolve part-way through an advance, so this is decided from the state at T0.
       ...(tables.hazards ?? [])
@@ -163,18 +163,24 @@ export function createClockHandlers(
             at !== null && at > T0 && at <= Tend && entry?.status === "resolved" && entry.optionId === h.whenOption
           );
         })
-        .map((hazard): Step => ({ T: times.get(hazard.atDeadlineOf)!.deadline!, order: 3, id: hazard.id, hazard })),
+        .map((hazard): Step => ({ T: times.get(hazard.atDeadlineOf)!.deadline!, order: 2, id: hazard.id, hazard })),
+      ...decisions
+        .filter((d) => state.decisions[d.id] === undefined && times.get(d.id)!.trigger <= Tend)
+        .map((decision): Step => ({ T: times.get(decision.id)!.trigger, order: 3, id: decision.id, decision })),
     ];
-    steps.sort((a, b) => a.T - b.T || a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    steps.sort(byTime);
 
     const events: EventDraft[] = [];
     const checkpoints: CheckpointCapture[] = [];
     let s = state;
-    for (const step of steps) {
+    // Resources are integrated from `base`: the start of the advance, or the moment a hazard last changed who uses what.
+    let base = state;
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i]!;
       const at = step.T > s.T ? step.T : s.T;
       if (at > s.T) {
         const dT = at - s.T;
-        s = clocksAt(state, s, tables, rateOf, actorId, at, tauAt(at));
+        s = clocksAt(base, s, tables, rateOf, actorId, at, tauAt(at));
         events.push({ kind: "ClockAdvanced", T: at, dT });
       }
       if (step.order === 0) {
@@ -188,10 +194,18 @@ export function createClockHandlers(
         events.push({ kind: "ResourceDepleted", T: at, resourceId: step.id, amount: 0 });
         continue;
       }
-      if (step.order === 3) {
+      if (step.order === 2) {
         const out = applyEffects(s, step.hazard.effects);
         s = out.state;
         events.push(...out.events);
+        // A hazard changes availability, so what each resource uses from now on differs (TIMELINES §7): integrate
+        // from here, and schedule the remaining depletions again from this state.
+        base = s;
+        const rest = steps.splice(i + 1).filter((r) => r.order !== 1);
+        const depletions = depletionTimes(s, tables, rateOf)
+          .filter((r) => r.T <= Tend)
+          .map((r): Step => ({ T: r.T, order: 1, id: r.id }));
+        steps.push(...[...rest, ...depletions].sort(byTime));
         continue;
       }
       const d = step.decision;
@@ -208,7 +222,7 @@ export function createClockHandlers(
     }
     if (Tend > s.T) {
       const dT = Tend - s.T;
-      s = clocksAt(state, s, tables, rateOf, actorId, Tend, tauAt(Tend));
+      s = clocksAt(base, s, tables, rateOf, actorId, Tend, tauAt(Tend));
       events.push({ kind: "ClockAdvanced", T: Tend, dT });
     }
     for (const [id, r] of Object.entries(s.resources)) {
