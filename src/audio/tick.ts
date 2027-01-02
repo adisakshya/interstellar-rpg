@@ -65,7 +65,10 @@ export interface TickerOptions {
 
 export interface Ticker {
   start(): void;
+  /** Ends the steady beat. Pulses already scheduled for a run still fire, so restarting the beat does not cut a run. */
   stop(): void;
+  /** Ends the beat and cancels every pulse that has not fired yet. */
+  dispose(): void;
   /** A fast, rising run for `days` days that were skipped at once (capped). */
   run(days: number): void;
 }
@@ -135,6 +138,9 @@ export function createTicker(options: TickerOptions): Ticker {
       if (timer !== null) clearTimer(timer);
       timer = null;
       next = null;
+    },
+    dispose() {
+      this.stop();
       for (const handle of pending) clearTimer(handle);
       pending.clear();
     },

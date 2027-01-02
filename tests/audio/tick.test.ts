@@ -173,11 +173,21 @@ describe("the visual pulse is scheduled at its click's time (GH #79)", () => {
     expect(span).toBeGreaterThan(1);
   });
 
-  it("cancels pulses that have not fired yet when the ticker stops", () => {
+  it("keeps a run's pulses when the beat is stopped and restarted, as unlocking audio does mid-run", () => {
+    const h = harness();
+    h.ticker.start();
+    h.ticker.run(400);
+    h.ticker.stop();
+    h.ticker.start();
+    h.advance(3);
+    expect(h.ticks.filter((i) => i < MAX_RUN_TICKS)).toHaveLength(MAX_RUN_TICKS);
+  });
+
+  it("cancels pulses that have not fired yet when the ticker is disposed", () => {
     const h = harness();
     h.ticker.start();
     h.ticker.run(10);
-    h.ticker.stop();
+    h.ticker.dispose();
     h.advance(5);
     expect(h.ticks).toEqual([0]); // only the pulse that was already due
   });

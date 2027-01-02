@@ -97,7 +97,7 @@ export function createAudio(options: AudioOptions): GameAudio {
       options.onSkip?.(days);
     },
     dispose() {
-      ticker.stop();
+      ticker.dispose();
     },
   };
 }
