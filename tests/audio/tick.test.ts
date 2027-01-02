@@ -64,16 +64,21 @@ function harness(over: { interval?: () => number | null; active?: () => boolean;
   let now = 0;
   const clicks: { at: number; pitch: number }[] = [];
   const ticks: number[] = [];
-  const timers: { run: () => void; live: boolean }[] = [];
+  const tickTimes: number[] = [];
+  // A fake clock: timers fire in due-time order as `advance` moves the sink clock forward.
+  const timers: { run: () => void; due: number; live: boolean }[] = [];
   const sink: ClickSink = { now: () => now, click: (at, pitch) => clicks.push({ at, pitch }) };
   const ticker = createTicker({
     sink,
     interval: over.interval ?? (() => 1.5),
     active: over.active ?? (() => true),
     enabled: over.enabled ?? (() => true),
-    onTick: (i) => ticks.push(i),
-    setTimer: (run) => {
-      const t = { run, live: true };
+    onTick: (i) => {
+      ticks.push(i);
+      tickTimes.push(now);
+    },
+    setTimer: (run, ms) => {
+      const t = { run, due: now + ms / 1000, live: true };
       timers.push(t);
       return t;
     },
@@ -83,16 +88,16 @@ function harness(over: { interval?: () => number | null; active?: () => boolean;
   });
   const advance = (seconds: number) => {
     const end = now + seconds;
-    while (now < end) {
-      now = Math.min(end, now + 0.1);
-      const t = timers.filter((x) => x.live).pop();
-      if (t) {
-        t.live = false;
-        t.run();
-      }
+    for (;;) {
+      const due = timers.filter((x) => x.live && x.due <= end).sort((a, b) => a.due - b.due)[0];
+      if (!due) break;
+      now = Math.max(now, due.due);
+      due.live = false;
+      due.run();
     }
+    now = end;
   };
-  return { ticker, clicks, ticks, advance };
+  return { ticker, clicks, ticks, tickTimes, advance };
 }
 
 describe("the ticker", () => {
@@ -138,6 +143,53 @@ describe("the ticker", () => {
     const later = h.clicks.slice(MAX_RUN_TICKS);
     expect(later.length).toBeGreaterThan(0);
     expect(later[0]!.at).toBeGreaterThan(runEnd + 1); // not on top of the run
+  });
+});
+
+describe("the visual pulse is scheduled at its click's time (GH #79)", () => {
+  it("spreads a run of skipped days over the run instead of firing every pulse at once", () => {
+    const h = harness();
+    h.ticker.run(400);
+    expect(h.clicks).toHaveLength(MAX_RUN_TICKS);
+    // Only the first click is due now; the other pulses wait for their clicks.
+    expect(h.ticks).toEqual([0]);
+    h.advance(3);
+    expect(h.ticks).toHaveLength(MAX_RUN_TICKS);
+    expect(h.ticks).toEqual(Array.from({ length: MAX_RUN_TICKS }, (_, i) => i));
+    // Each pulse fires at its own click's time, so the run lasts about as long as the audio does.
+    h.clicks.forEach((c, i) => expect(h.tickTimes[i]!).toBeCloseTo(c.at, 5));
+    const span = h.tickTimes[MAX_RUN_TICKS - 1]! - h.tickTimes[0]!;
+    expect(span).toBeGreaterThan(1);
+    expect(span).toBeLessThan(2);
+  });
+
+  it("does the same with sound off, so a sighted player still sees the accelerated run", () => {
+    const h = harness({ enabled: () => false });
+    h.ticker.run(400);
+    expect(h.clicks).toHaveLength(0);
+    h.advance(3);
+    expect(h.ticks).toHaveLength(MAX_RUN_TICKS);
+    const span = h.tickTimes[MAX_RUN_TICKS - 1]! - h.tickTimes[0]!;
+    expect(span).toBeGreaterThan(1);
+  });
+
+  it("keeps a run's pulses when the beat is stopped and restarted, as unlocking audio does mid-run", () => {
+    const h = harness();
+    h.ticker.start();
+    h.ticker.run(400);
+    h.ticker.stop();
+    h.ticker.start();
+    h.advance(3);
+    expect(h.ticks.filter((i) => i < MAX_RUN_TICKS)).toHaveLength(MAX_RUN_TICKS);
+  });
+
+  it("cancels pulses that have not fired yet when the ticker is disposed", () => {
+    const h = harness();
+    h.ticker.start();
+    h.ticker.run(10);
+    h.ticker.dispose();
+    h.advance(5);
+    expect(h.ticks).toEqual([0]); // only the pulse that was already due
   });
 });
 

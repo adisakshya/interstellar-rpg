@@ -54,7 +54,10 @@ export interface TickerOptions {
   /** Is the game running in real time (not paused, held by a prompt or subtitle, or finished)? */
   readonly active: () => boolean;
   readonly enabled: () => boolean;
-  /** Called once per audible or silent-muted tick, for the visual cue. */
+  /**
+   * Called once per audible or silent-muted tick, for the visual cue, at the moment its click sounds (its scheduled time
+   * on the sink clock), so a run of skipped days pulses as a run and not as one flash.
+   */
   readonly onTick?: (index: number) => void;
   readonly setTimer?: (run: () => void, ms: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
@@ -62,7 +65,10 @@ export interface TickerOptions {
 
 export interface Ticker {
   start(): void;
+  /** Ends the steady beat. Pulses already scheduled for a run still fire, so restarting the beat does not cut a run. */
   stop(): void;
+  /** Ends the beat and cancels every pulse that has not fired yet. */
+  dispose(): void;
   /** A fast, rising run for `days` days that were skipped at once (capped). */
   run(days: number): void;
 }
@@ -86,10 +92,24 @@ export function createTicker(options: TickerOptions): Ticker {
   let next: number | null = null;
   let count = 0;
   let holdUntil = 0;
+  /** Visual pulses waiting for their click's time, so `stop` can cancel them. */
+  const pending = new Set<unknown>();
 
   const emit = (at: number, pitch: number, gain: number) => {
     if (options.enabled()) options.sink.click(at, pitch, gain);
-    options.onTick?.(count++);
+    const index = count++;
+    const onTick = options.onTick;
+    if (!onTick) return;
+    const delayMs = (at - options.sink.now()) * 1000;
+    if (!(delayMs > 0)) {
+      onTick(index);
+      return;
+    }
+    const handle: unknown = setTimer(() => {
+      pending.delete(handle);
+      onTick(index);
+    }, delayMs);
+    pending.add(handle);
   };
 
   const poll = () => {
@@ -118,6 +138,11 @@ export function createTicker(options: TickerOptions): Ticker {
       if (timer !== null) clearTimer(timer);
       timer = null;
       next = null;
+    },
+    dispose() {
+      this.stop();
+      for (const handle of pending) clearTimer(handle);
+      pending.clear();
     },
     run(days) {
       const n = Math.min(Math.max(Math.floor(days), 0), MAX_RUN_TICKS);
